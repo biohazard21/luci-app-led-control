@@ -1,0 +1,45 @@
+name: Test and build OpenWrt package
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      sdk:
+        description: Published openwrt/sdk tag
+        required: true
+        default: x86_64-25.12.0
+permissions:
+  contents: read
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: node tests/run.cjs
+      - run: node scripts/build.cjs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: source-and-portable-installer
+          path: dist/*
+  package:
+    needs: tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set executable modes
+        run: chmod +x root/etc/init.d/led-control root/etc/uci-defaults/90-led-control root/usr/libexec/led-control root/usr/libexec/led-control-remove root/usr/libexec/rpcd/led-control
+      - uses: openwrt/gh-action-sdk@main
+        env:
+          ARCH: ${{ inputs.sdk || 'x86_64-25.12.0' }}
+          PACKAGES: luci-app-led-control
+          FEEDNAME: lednight
+      - uses: actions/upload-artifact@v4
+        with:
+          name: openwrt-package
+          path: |
+            bin/packages/**/*.apk
+            bin/packages/**/*.ipk
+          if-no-files-found: error

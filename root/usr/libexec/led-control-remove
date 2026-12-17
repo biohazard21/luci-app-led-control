@@ -1,0 +1,150 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Fixed-purpose removal helper. No package name, path or shell command is accepted
+# from LuCI. Kept separate from the read-only status endpoint.
+JOB=/var/run/led-control-removal
+SAVED=/var/run/led-control/saved
+MANUAL=/usr/share/led-control/manual-install
+SERVICE=/etc/init.d/led-control
+STOCK_LED=/etc/init.d/led
+CONFIG=/etc/config/led-control
+
+result() {
+	# Strings are fixed by this script, never copied from request input.
+	printf '{"state":"%s","method":"%s","message":"%s"}\n' "$1" "${METHOD:-unknown}" "$2" > "$JOB/result.new" || return 1
+	mv "$JOB/result.new" "$JOB/result.json"
+}
+
+detect_method() {
+	METHOD=unknown
+	if [ -f "$MANUAL" ]; then
+		METHOD=manual
+	elif command -v apk >/dev/null 2>&1 && apk info -e luci-app-led-control >/dev/null 2>&1; then
+		METHOD=apk
+	elif command -v opkg >/dev/null 2>&1 && opkg status luci-app-led-control 2>/dev/null | grep -q '^Status:.* installed'; then
+		METHOD=opkg
+	else
+		return 1
+	fi
+}
+
+prepare_job() {
+	umask 077
+	mkdir -p "$JOB" || return 1
+	mkdir "$JOB/lock" 2>/dev/null || return 1
+}
+
+restore_day() {
+	# procd may acknowledge stop before the daemon's TERM handler has finished.
+	"$SERVICE" stop || return 1
+	local snapshot pending attempt=0
+	while :; do
+		pending=0
+		for snapshot in "$SAVED"/*; do
+			[ -d "$snapshot" ] || continue
+			case "$snapshot" in *.new) continue;; esac
+			pending=1
+		done
+		if [ "$pending" = 0 ]; then
+			# Apply the current stock UCI LED settings after restoring unmanaged
+			# power/radio triggers. Do not use 'turnon', which first detaches every
+			# trigger and can leave radio LEDs dark when absent from UCI system.
+			"$STOCK_LED" start || return 1
+			return 0
+		fi
+		[ "$attempt" -ge 15 ] && return 1
+		sleep 1
+		attempt=$((attempt + 1))
+	done
+}
+
+remove_manual() {
+	"$SERVICE" disable || return 1
+	rm -f /etc/init.d/led-control /usr/libexec/led-control /usr/libexec/rpcd/led-control || return 1
+	rm -f /usr/share/rpcd/acl.d/luci-app-led-control.json /usr/share/luci/menu.d/luci-app-led-control.json || return 1
+	rm -f /www/luci-static/resources/view/led-control/settings.js || return 1
+	rm -f /etc/uci-defaults/90-led-control || return 1
+	rm -f /usr/share/led-control/manual-install /usr/share/led-control/uninstall.sh || return 1
+	rm -rf /var/run/led-control || return 1
+	# Shell functions are parsed before this file removes itself.
+	rm -f /usr/libexec/led-control-remove || return 1
+	rmdir /www/luci-static/resources/view/led-control /usr/share/led-control 2>/dev/null || true
+}
+
+perform_removal() {
+	if ! detect_method; then
+		result error 'Installation method is unknown; no files were removed.'
+		return 1
+	fi
+	result running 'Restoring daytime LEDs before removal.' || return 1
+	if ! restore_day; then
+		result error 'Could not restore all LEDs; package was kept. See remove.log.'
+		return 1
+	fi
+	rm -f "$JOB/config.saved"
+	if [ -f "$CONFIG" ]; then
+		cp "$CONFIG" "$JOB/config.saved" || { result error 'Could not back up configuration.'; return 1; }
+	fi
+	local rc=0
+	case "$METHOD" in
+		manual) remove_manual || rc=$?;;
+		apk) apk del luci-app-led-control || rc=$?;;
+		opkg) opkg remove luci-app-led-control || rc=$?;;
+	esac
+	if [ "$rc" != 0 ]; then
+		if [ -f "$JOB/config.saved" ]; then cp "$JOB/config.saved" "$CONFIG" || true; fi
+		result error 'Package removal failed. See remove.log.'
+		return 1
+	fi
+	# Successful uninstall is a full purge of this application's settings only.
+	uci -q revert led-control >/dev/null 2>&1 || true
+	rm -f "$CONFIG" "$CONFIG.apk-save" "$CONFIG.opkg" "$CONFIG.opkg-old" "$CONFIG.opkg-dist" "$JOB/config.saved" || {
+		result error 'Package removed but its configuration could not be deleted.'
+		return 1
+	}
+	rm -f /tmp/luci-indexcache
+	rm -rf /tmp/luci-modulecache
+	# Leave rpcd running so the browser can read the final result via rpcd-mod-file
+	# after this package's own RPC endpoint has disappeared.
+	result done 'LED-Control and its settings were removed. Stock LED behaviour restored.'
+}
+
+request_remove() {
+	if ! prepare_job; then
+		printf '%s\n' '{"accepted":false,"message":"Removal is already running or its job directory is unavailable."}'
+		return 0
+	fi
+	if ! result queued 'Removal queued.'; then
+		rmdir "$JOB/lock"
+		printf '%s\n' '{"accepted":false,"message":"Could not create removal status."}'
+		return 0
+	fi
+	if start_worker >/dev/null 2>&1; then
+		printf '%s\n' '{"accepted":true}'
+	else
+		result error 'Could not start removal worker.'
+		rmdir "$JOB/lock"
+		printf '%s\n' '{"accepted":false,"message":"Could not start removal worker."}'
+	fi
+}
+
+start_worker() {
+	start-stop-daemon -S -b -x /usr/libexec/led-control-remove -- worker
+}
+
+worker() {
+	trap 'rmdir "$JOB/lock" 2>/dev/null' EXIT
+	perform_removal > "$JOB/remove.log" 2>&1
+}
+
+if [ "${LED_CONTROL_REMOVE_LIBRARY:-0}" != 1 ]; then
+	case "$1" in
+		request) request_remove;;
+		worker) worker;;
+		sync)
+			prepare_job || { echo 'Removal job is busy.' >&2; exit 1; }
+			worker
+			;;
+		*) echo 'Usage: led-control-remove {request|worker|sync}' >&2; exit 2;;
+	esac
+fi

@@ -1,0 +1,12 @@
+config settings 'main'
+	# Installation does not change LEDs until explicitly enabled.
+	option enabled '0'
+	option mode 'auto'
+	option start '22:00'
+	option end '08:00'
+	option night_mode 'steady'
+	option steady_led 'blue:wan-online'
+	# Percentage for brightness mode; intermediate levels require dimmable LEDs.
+	option brightness '100'
+	# An empty list selects supported physical LEDs automatically.
+	# Internal mt76-phy* entries are excluded from automatic selection.

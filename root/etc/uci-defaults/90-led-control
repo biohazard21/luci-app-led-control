@@ -1,0 +1,5 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# The daemon is enabled, but the feature stays disabled until opted in via UCI.
+/etc/init.d/led-control enable
+exit 0

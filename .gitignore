@@ -1,0 +1,6 @@
+dist/
+.tools/
+*.log
+scripts/install-router.ps1
+.DS_Store
+Thumbs.db

@@ -1,0 +1,14 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Read status and request fixed-purpose removal; distinct read/write ACLs.
+case "$1" in
+	list) printf '%s\n' '{"status":{},"remove":{}}';;
+	call)
+		case "$2" in
+			status) exec /usr/libexec/led-control status;;
+			remove) exec /usr/libexec/led-control-remove request;;
+			*) exit 1;;
+		esac
+		;;
+	*) exit 1;;
+esac

@@ -1,0 +1,14 @@
+{
+  "luci-app-led-control": {
+    "description": "Read LED-Control status, configure its schedule and remove only LED-Control",
+    "read": {
+      "ubus": { "led-control": ["status"], "file": ["read"] },
+      "file": { "/var/run/led-control-removal/result.json": ["read"] },
+      "uci": ["led-control"]
+    },
+    "write": {
+      "ubus": { "led-control": ["remove"] },
+      "uci": ["led-control"]
+    }
+  }
+}

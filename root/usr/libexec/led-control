@@ -1,0 +1,302 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Runtime LED overrides. Never edits /etc/config/system or root's crontab.
+
+LED_ROOT=${LED_CONTROL_LED_ROOT:-/sys/class/leds}
+RUN=${LED_CONTROL_RUN:-/var/run/led-control}
+ATTRS='device_name interval link tx rx rx_errors tx_errors link_10 link_100 link_1000 link_2500 link_5000 link_10000 half_duplex full_duplex delay_on delay_off invert'
+
+read_value() {
+	VALUE=
+	[ -r "$1" ] || return 1
+	IFS= read -r VALUE < "$1" || [ -n "$VALUE" ]
+}
+
+valid_led() {
+	case "$1" in ''|.|..|*[!a-zA-Z0-9_:.-]*) return 1;; esac
+	[ -r "$LED_ROOT/$1/brightness" ] && [ -r "$LED_ROOT/$1/trigger" ]
+}
+
+get_trigger() {
+	read_value "$LED_ROOT/$1/trigger" || return 1
+	case "$VALUE" in *'['*']'*) TRIGGER=${VALUE#*\[}; TRIGGER=${TRIGGER%%\]*};; *) return 1;; esac
+}
+
+supported_trigger() {
+	case "$1" in none|default-on|netdev|timer|heartbeat|phy[0-9]*rx|phy[0-9]*tx|phy[0-9]*assoc|phy[0-9]*radio|phy[0-9]*tpt) return 0;; esac
+	return 1
+}
+
+time_minutes() {
+	case "$1" in [0-2][0-9]:[0-5][0-9]) ;; *) return 1;; esac
+	local h=${1%:*} m=${1#*:}
+	h=${h#0}; m=${m#0}
+	[ "${h:-0}" -le 23 ] || return 1
+	MINUTES=$(( ${h:-0} * 60 + ${m:-0} ))
+}
+
+select_led() {
+	valid_led "$1" || return 0
+	case " $SELECTED " in *" $1 "*) ;; *) SELECTED="${SELECTED:+$SELECTED }$1";; esac
+}
+
+load_settings() {
+	config_load led-control || return 1
+	config_get_bool ENABLED main enabled 0
+	config_get MODE main mode auto
+	config_get START main start 22:00
+	config_get END main end 08:00
+	config_get NIGHT_MODE main night_mode steady
+	config_get STEADY main steady_led blue:wan-online
+	config_get BRIGHTNESS main brightness 100
+	case "$MODE" in auto|day|off|steady|brightness) ;; *) return 1;; esac
+	case "$NIGHT_MODE" in off|steady|brightness) ;; *) return 1;; esac
+	case "$BRIGHTNESS" in 0|25|50|75|100) ;; *) return 1;; esac
+	time_minutes "$START" || return 1
+	START_MIN=$MINUTES
+	time_minutes "$END" || return 1
+	END_MIN=$MINUTES
+	# Equal times are ambiguous; never silently interpret as a 24h blackout.
+	[ "$START_MIN" -ne "$END_MIN" ] || return 1
+	SELECTED=
+	local configured id
+	config_get configured main leds
+	if [ -n "$configured" ]; then
+		# LuCI versions may store MultiValue as a UCI list or a space-separated option.
+		for id in $configured; do select_led "$id"; done
+	else
+		local path
+		for path in "$LED_ROOT"/*; do
+			id=${path##*/}
+			case "$id" in mt76-phy*) continue;; esac
+			if get_trigger "$id" && supported_trigger "$TRIGGER"; then select_led "$id"; fi
+		done
+	fi
+	# A steady indicator is only allowed if selected for management.
+	if [ "$ENABLED" = 1 ] && { [ "$MODE" = steady ] || { [ "$MODE" = auto ] && [ "$NIGHT_MODE" = steady ]; }; }; then
+		case " $SELECTED " in *" $STEADY "*) ;; *) return 1;; esac
+	fi
+	if [ "$ENABLED" = 1 ] && [ "$BRIGHTNESS" -gt 0 ] && [ "$BRIGHTNESS" -lt 100 ] &&
+		{ [ "$MODE" = brightness ] || { [ "$MODE" = auto ] && [ "$NIGHT_MODE" = brightness ]; }; }; then
+		for id in $SELECTED; do
+			read_value "$LED_ROOT/$id/max_brightness" || return 1
+			case "$VALUE" in ''|*[!0-9]*) return 1;; esac
+			[ "$VALUE" -gt 1 ] || return 1
+		done
+	fi
+}
+
+effective_mode() {
+	EFFECTIVE=day
+	[ "$ENABLED" = 1 ] || return 0
+	if [ "$MODE" != auto ]; then EFFECTIVE=$MODE; return 0; fi
+	local now
+	now=$(date +%H:%M)
+	time_minutes "$now" || return 1
+	if [ "$START_MIN" -lt "$END_MIN" ]; then
+		[ "$MINUTES" -ge "$START_MIN" ] && [ "$MINUTES" -lt "$END_MIN" ] && EFFECTIVE=$NIGHT_MODE
+	else
+		{ [ "$MINUTES" -ge "$START_MIN" ] || [ "$MINUTES" -lt "$END_MIN" ]; } && EFFECTIVE=$NIGHT_MODE
+	fi
+	return 0
+}
+
+capture_led() {
+	local id=$1 attr tmp="$RUN/saved/$1.new"
+	[ -d "$RUN/saved/$id" ] && return 0
+	get_trigger "$id" && supported_trigger "$TRIGGER" || return 1
+	rm -rf "$tmp"
+	mkdir -p "$tmp" || return 1
+	printf '%s\n' "$TRIGGER" > "$tmp/trigger" || return 1
+	read_value "$LED_ROOT/$id/brightness" || return 1
+	printf '%s\n' "$VALUE" > "$tmp/brightness" || return 1
+	for attr in $ATTRS; do
+		if read_value "$LED_ROOT/$id/$attr"; then
+			printf '%s\n' "$VALUE" > "$tmp/$attr" || return 1
+		fi
+	done
+	mv "$tmp" "$RUN/saved/$id"
+}
+
+restore_led() {
+	local id=$1 dir="$RUN/saved/$1" attr trigger brightness failed=0
+	[ -d "$dir" ] || return 0
+	# Keep snapshots for a temporarily absent device, for retry after hotplug.
+	valid_led "$id" || return 1
+	read_value "$dir/trigger" || return 1
+	trigger=$VALUE
+	read_value "$dir/brightness" || return 1
+	brightness=$VALUE
+	# brightness=0 can detach a Linux trigger; restore brightness BEFORE trigger.
+	# BusyBox printf may emit multiple writes with procd's unbuffered stdout.
+	# sysfs attributes parse each write independently; use echo for one full value.
+	echo none > "$LED_ROOT/$id/trigger" || return 1
+	echo "$brightness" > "$LED_ROOT/$id/brightness" || return 1
+	echo "$trigger" > "$LED_ROOT/$id/trigger" || return 1
+	for attr in $ATTRS; do
+		if [ -f "$dir/$attr" ] && [ -e "$LED_ROOT/$id/$attr" ]; then
+			read_value "$dir/$attr" || { failed=1; continue; }
+			echo "$VALUE" > "$LED_ROOT/$id/$attr" || failed=1
+		fi
+	done
+	[ "$failed" = 0 ] || return 1
+	rm -rf "$dir"
+}
+
+restore_all() {
+	local dir id failed=0
+	for dir in "$RUN/saved"/*; do
+		[ -d "$dir" ] || continue
+		id=${dir##*/}
+		case "$id" in *.new) continue;; esac
+		valid_led "$id" || { failed=1; continue; }
+		restore_led "$id" || failed=1
+	done
+	return "$failed"
+}
+
+write_night() {
+	local id=$1 target=0
+	[ "$EFFECTIVE" = steady ] && [ "$id" = "$STEADY" ] && {
+		read_value "$LED_ROOT/$id/max_brightness" || return 1
+		target=$VALUE
+	}
+	if [ "$EFFECTIVE" = brightness ]; then
+		read_value "$LED_ROOT/$id/max_brightness" || return 1
+		case "$VALUE" in ''|*[!0-9]*) return 1;; esac
+		target=$(( (VALUE * BRIGHTNESS + 50) / 100 ))
+		# A nonzero preset must not quantize to off on a low-resolution dimmer.
+		[ "$BRIGHTNESS" = 0 ] || [ "$target" -gt 0 ] || target=1
+	fi
+	# Do not detach/reinstall a correct trigger every tick.
+	get_trigger "$id" || return 1
+	[ "$TRIGGER" = none ] || echo none > "$LED_ROOT/$id/trigger" || return 1
+	read_value "$LED_ROOT/$id/brightness" || return 1
+	[ "$VALUE" = "$target" ] || echo "$target" > "$LED_ROOT/$id/brightness"
+}
+
+tick() {
+	local id dir failed=0
+	if ! load_settings || ! effective_mode; then
+		# Invalid config must not leave the router permanently dark.
+		restore_all
+		printf 'error\n' > "$RUN/mode"
+		return 1
+	fi
+	if [ "$EFFECTIVE" = day ]; then
+		restore_all || failed=1
+	else
+		# Restore LEDs removed from the selection while night mode is active.
+		for dir in "$RUN/saved"/*; do
+			[ -d "$dir" ] || continue
+			id=${dir##*/}
+			case "$id" in *.new) continue;; esac
+			case " $SELECTED " in *" $id "*) ;; *) restore_led "$id" || failed=1;; esac
+		done
+		for id in $SELECTED; do
+			if ! capture_led "$id"; then
+				printf '%s: could not capture original LED state\n' "$id" > "$RUN/error"
+				failed=1
+			elif ! write_night "$id"; then
+				printf '%s: could not apply night LED state\n' "$id" > "$RUN/error"
+				failed=1
+			fi
+		done
+	fi
+	if [ "$failed" = 0 ]; then
+		rm -f "$RUN/error"
+		printf '%s\n' "$EFFECTIVE" > "$RUN/mode"
+	else
+		printf 'error\n' > "$RUN/mode"
+	fi
+	return "$failed"
+}
+
+status_json() {
+	. /usr/share/libubox/jshn.sh
+	local ok=1 current=day path id brightness max trigger selected supported running=0
+	load_settings && effective_mode || ok=0
+	read_value "$RUN/mode" && current=$VALUE
+	if read_value "$RUN/pid" && kill -0 "$VALUE" 2>/dev/null; then running=1; fi
+	json_init
+	json_add_boolean valid_config "$ok"
+	json_add_boolean running "$running"
+	json_add_string mode "$current"
+	if read_value "$RUN/error"; then json_add_string error "$VALUE"; fi
+	json_add_string desired "${EFFECTIVE:-day}"
+	json_add_int brightness_percent "${BRIGHTNESS:-100}"
+	json_add_string time "$(date '+%Y-%m-%d %H:%M:%S %Z')"
+	json_add_array leds
+	for path in "$LED_ROOT"/*; do
+		id=${path##*/}
+		valid_led "$id" || continue
+		get_trigger "$id" || continue
+		trigger=$TRIGGER
+		read_value "$path/brightness"; brightness=$VALUE
+		read_value "$path/max_brightness"; max=$VALUE
+		selected=0; supported=0
+		case " $SELECTED " in *" $id "*) selected=1;; esac
+		# A saved supported trigger remains supported during the night.
+		if read_value "$RUN/saved/$id/trigger"; then
+			supported_trigger "$VALUE" && supported=1
+		else
+			supported_trigger "$trigger" && supported=1
+		fi
+		json_add_object
+		json_add_string id "$id"
+		json_add_string trigger "$trigger"
+		json_add_string brightness "$brightness"
+		json_add_string max_brightness "$max"
+		json_add_boolean dimmable "$([ "${max:-0}" -gt 1 ] 2>/dev/null && echo 1 || echo 0)"
+		json_add_boolean selected "$selected"
+		json_add_boolean supported "$supported"
+		json_close_object
+	done
+	json_close_array
+	json_dump
+}
+
+run_daemon() {
+	local was_failed=0 debug=0
+	umask 077
+	mkdir -p "$RUN/saved" || return 1
+	# procd provides one service instance; a PID guard rejects duplicate manual runs.
+	if read_value "$RUN/pid" && kill -0 "$VALUE" 2>/dev/null; then
+		return 1
+	fi
+	printf '%s\n' "$$" > "$RUN/pid" || return 1
+	trap 'restore_all; rm -f "$RUN/pid" "$RUN/mode"; exit 0' TERM INT
+	config_load led-control
+	config_get_bool debug main debug 0
+	if [ "$debug" = 1 ]; then
+		exec 2> "$RUN/trace"
+		set -x
+	fi
+	# On boot, let the stock LED service and radio drivers finish initial setup.
+	sleep 5
+	while :; do
+		if tick; then
+			was_failed=0
+		else
+			if [ "$was_failed" != 1 ]; then
+				if read_value "$RUN/error"; then
+					logger -t led-control "$VALUE"
+				else
+					logger -t led-control 'Could not apply LED mode. Check times, selected LEDs, triggers and sysfs write permissions.'
+				fi
+			fi
+			was_failed=1
+		fi
+		sleep 10 &
+		wait "$!"
+	done
+}
+
+if [ "${LED_CONTROL_LIBRARY:-0}" != 1 ]; then
+	. /lib/functions.sh
+	case "$1" in
+		status) status_json;;
+		run) run_daemon;;
+		*) echo 'Usage: led-control {run|status}' >&2; exit 2;;
+	esac
+fi

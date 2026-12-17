@@ -1,0 +1,14 @@
+{
+  "admin/system/led-control": {
+    "title": "LED-Control",
+    "order": 61,
+    "action": {
+      "type": "view",
+      "path": "led-control/settings"
+    },
+    "depends": {
+      "acl": ["luci-app-led-control"],
+      "uci": { "led-control": true }
+    }
+  }
+}
