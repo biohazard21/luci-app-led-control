@@ -22,6 +22,8 @@ Cudy WR3000U v1 с OpenWrt 25.12.6. Поддержка других моделе
 
 ## Установка
 
+**[Подробная инструкция: Windows → SSH → установка и настройка](INSTALL.md).**
+
 Нужны OpenWrt, LuCI, procd, rpcd, rpcd-mod-file, jshn и start-stop-daemon.
 Установщик проверяет зависимости. Старые версии OpenWrt/LuCI не проверены.
 
