@@ -31,11 +31,18 @@ jobs:
       - uses: actions/checkout@v4
       - name: Set executable modes
         run: chmod +x root/etc/init.d/led-control root/etc/uci-defaults/90-led-control root/usr/libexec/led-control root/usr/libexec/led-control-remove root/usr/libexec/rpcd/led-control
+      - name: Prepare SDK feed
+        shell: bash
+        run: |
+          package_dir="$RUNNER_TEMP/led-control-feed/luci-app-led-control"
+          mkdir -p "$package_dir"
+          cp -R Makefile LICENSE root htdocs "$package_dir/"
       - uses: openwrt/gh-action-sdk@main
         env:
           ARCH: ${{ inputs.sdk || 'x86_64-25.12.0' }}
           PACKAGES: luci-app-led-control
-          FEEDNAME: lednight
+          FEEDNAME: ledcontrol
+          FEED_DIR: ${{ runner.temp }}/led-control-feed
       - uses: actions/upload-artifact@v4
         with:
           name: openwrt-package
